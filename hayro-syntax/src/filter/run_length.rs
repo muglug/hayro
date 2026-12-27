@@ -2,11 +2,15 @@ use crate::reader::Reader;
 use alloc::vec;
 use alloc::vec::Vec;
 
-pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode(data: &[u8], max_len: usize) -> Option<Vec<u8>> {
     let mut reader = Reader::new(data);
     let mut decoded = vec![];
 
     loop {
+        if decoded.len() > max_len {
+            return None;
+        }
+
         let length = reader.read_byte()?;
 
         match length {
@@ -28,7 +32,7 @@ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    Some(decoded)
+    (decoded.len() <= max_len).then_some(decoded)
 }
 
 #[cfg(test)]
@@ -39,14 +43,22 @@ mod tests {
     fn run_length() {
         let input = vec![4, 10, 11, 12, 13, 14, 253, 3, 128];
         assert_eq!(
-            decode(&input).unwrap(),
+            decode(&input, usize::MAX).unwrap(),
             vec![10, 11, 12, 13, 14, 3, 3, 3, 3]
         );
     }
 
     #[test]
     fn consecutive_maximum_runs() {
-        let output = decode(&[129, 3, 129, 4, 128]).unwrap();
+        let output = decode(&[129, 3, 129, 4, 128], usize::MAX).unwrap();
         assert_eq!(output, [[3; 128], [4; 128]].concat());
+    }
+
+    #[test]
+    fn decode_too_long() {
+        let runs = [&[129, 0].repeat(100)[..], &[128]].concat();
+
+        assert!(decode(&runs, 12_799).is_none());
+        assert_eq!(decode(&runs, 12_800).unwrap().len(), 12_800);
     }
 }

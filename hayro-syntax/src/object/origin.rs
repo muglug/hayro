@@ -53,6 +53,13 @@ impl<'a> Origin<'a> {
         self.resolve_with(object, Object::read)
     }
 
+    pub(crate) fn max_decoded_len(self) -> Option<usize> {
+        match self {
+            Self::File { xref, .. } => xref.settings().max_decoded_len,
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn is_encrypted(self) -> bool {
         match self {

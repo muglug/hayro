@@ -12,6 +12,7 @@ pub(crate) fn decode(
     data: &[u8],
     params: &Dict<'_>,
     image_params: &ImageDecodeParams,
+    max_len: usize,
 ) -> Option<FilterResult<'static>> {
     let k = params.get::<i32>(K).unwrap_or(0);
 
@@ -55,12 +56,19 @@ pub(crate) fn decode(
             white: u8,
             last_byte_mask: u8,
             decoded_rows: u32,
+            max_len: usize,
+            too_long: bool,
         }
 
         impl RowSink for BitPackDecoder {
             fn push_row(&mut self, changes: &[u32]) {
                 let start = self.decoded_rows as usize * self.stride;
                 let end = start + self.stride;
+
+                if end > self.max_len {
+                    self.too_long = true;
+                    return;
+                }
 
                 if self.output.len() < end {
                     self.output.resize(end, self.white);
@@ -92,18 +100,26 @@ pub(crate) fn decode(
         }
 
         let stride = (columns as usize).div_ceil(8);
+        let packed_len = stride.checked_mul(rows as usize)?;
+
+        if packed_len > max_len {
+            return None;
+        }
+
         let mut decoder = BitPackDecoder {
-            output: vec![white; stride.checked_mul(rows as usize)?],
+            output: vec![white; packed_len],
             columns,
             stride,
             white,
             last_byte_mask: 0xFF_u8 << ((8 - columns % 8) % 8),
             decoded_rows: 0,
+            max_len,
+            too_long: false,
         };
         let result = hayro_ccitt::decode(data, &mut decoder, &settings);
 
         // Lenient: return partial output if at least one row decoded (0001763.pdf).
-        if result.is_err() && decoder.decoded_rows == 0 {
+        if decoder.too_long || result.is_err() && decoder.decoded_rows == 0 {
             return None;
         }
 
@@ -118,12 +134,19 @@ pub(crate) fn decode(
             columns: u32,
             white: u8,
             decoded_rows: u32,
+            max_len: usize,
+            too_long: bool,
         }
 
         impl RowSink for Luma8Decoder {
             fn push_row(&mut self, changes: &[u32]) {
                 let start = self.decoded_rows as usize * self.columns as usize;
                 let end = start + self.columns as usize;
+
+                if end > self.max_len {
+                    self.too_long = true;
+                    return;
+                }
 
                 if self.output.len() < end {
                     self.output.resize(end, self.white);
@@ -139,15 +162,21 @@ pub(crate) fn decode(
             }
         }
 
+        if output_len > max_len {
+            return None;
+        }
+
         let mut decoder = Luma8Decoder {
             output: vec![white; output_len],
             columns,
             white,
             decoded_rows: 0,
+            max_len,
+            too_long: false,
         };
         let result = hayro_ccitt::decode(data, &mut decoder, &settings);
 
-        if result.is_err() && decoder.decoded_rows == 0 {
+        if decoder.too_long || result.is_err() && decoder.decoded_rows == 0 {
             return None;
         }
 
@@ -218,7 +247,13 @@ mod tests {
     fn issue1258() {
         let params = Dict::from_bytes(b"<< /K 0 /Columns 8 /Rows 1 >>").unwrap();
 
-        let decoded = decode(&[0x35, 0x14], &params, &ImageDecodeParams::default()).unwrap();
+        let decoded = decode(
+            &[0x35, 0x14],
+            &params,
+            &ImageDecodeParams::default(),
+            usize::MAX,
+        )
+        .unwrap();
 
         assert_eq!(decoded.data.as_ref(), &[0; 8]);
         assert_eq!(decoded.image_data.unwrap().height, 1);
@@ -228,7 +263,13 @@ mod tests {
     fn unknown_rows() {
         let params = Dict::from_bytes(b"<< /K 0 /Columns 8 >>").unwrap();
 
-        let decoded = decode(&[0x35, 0x14], &params, &ImageDecodeParams::default()).unwrap();
+        let decoded = decode(
+            &[0x35, 0x14],
+            &params,
+            &ImageDecodeParams::default(),
+            usize::MAX,
+        )
+        .unwrap();
         assert_eq!(decoded.data.as_ref(), &[0; 8]);
         assert_eq!(decoded.image_data.unwrap().height, 1);
 
@@ -236,8 +277,26 @@ mod tests {
             is_indexed: true,
             ..Default::default()
         };
-        let decoded = decode(&[0x35, 0x14], &params, &image_params).unwrap();
+        let decoded = decode(&[0x35, 0x14], &params, &image_params, usize::MAX).unwrap();
         assert_eq!(decoded.data.as_ref(), &[0]);
         assert_eq!(decoded.image_data.unwrap().height, 1);
+    }
+
+    #[test]
+    fn decode_too_long() {
+        let params = Dict::from_bytes(b"<< /K 0 /Columns 8 /Rows 1 >>").unwrap();
+        let unknown_rows = Dict::from_bytes(b"<< /K 0 /Columns 8 >>").unwrap();
+        let indexed = ImageDecodeParams {
+            is_indexed: true,
+            ..Default::default()
+        };
+
+        for params in [&params, &unknown_rows] {
+            let default = ImageDecodeParams::default();
+            assert!(decode(&[0x35, 0x14], params, &default, 7).is_none());
+            assert!(decode(&[0x35, 0x14], params, &default, 8).is_some());
+            assert!(decode(&[0x35, 0x14], params, &indexed, 0).is_none());
+            assert!(decode(&[0x35, 0x14], params, &indexed, 1).is_some());
+        }
     }
 }

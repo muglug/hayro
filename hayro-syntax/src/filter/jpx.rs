@@ -17,7 +17,11 @@ impl ImageColorSpace {
     }
 }
 
-pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterResult<'static>> {
+pub(crate) fn decode(
+    data: &[u8],
+    params: &ImageDecodeParams,
+    max_len: usize,
+) -> Option<FilterResult<'static>> {
     use crate::object::stream::ImageColorSpace;
 
     let settings = DecodeSettings {
@@ -56,6 +60,18 @@ pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterRe
         },
     };
     let has_alpha = image.has_alpha();
+    let channels = cs.num_components() as usize + usize::from(has_alpha);
+
+    // Each channel is decoded as `f32` samples, beside the coefficients of one tile.
+    if (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(channels + 1)?
+        .checked_mul(size_of::<f32>())?
+        > max_len
+    {
+        return None;
+    }
+
     let mut decoder_context = hayro_jpeg2000::DecoderContext::default();
     let bitmap = image.decode(&mut decoder_context).ok()?.data_u8().ok()?;
 
@@ -203,6 +219,9 @@ impl<'a> BitWriter<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::decode;
+    use crate::object::stream::ImageDecodeParams;
+
     use super::{BitWriter, scale};
     use crate::bit_reader::{BitReader, bit_mask};
 
@@ -368,5 +387,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn decode_too_long() {
+        let data = include_bytes!("../../../hayro-jpeg2000/tests/streams/codestream_tiny.j2k");
+        let params = ImageDecodeParams::default();
+        let decoded = decode(data, &params, usize::MAX).unwrap();
+        let info = decoded.image_data.unwrap();
+        let pixels = info.width as usize * info.height as usize;
+        let working = (decoded.data.len() / pixels + 1) * pixels * 4;
+
+        assert!(decode(data, &params, working - 1).is_none());
+        assert!(decode(data, &params, working).is_some());
     }
 }

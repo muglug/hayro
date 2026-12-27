@@ -90,10 +90,15 @@ impl<'a> Page<'a> {
         }
 
         let streams = self.inner.get::<Array<'a>>(CONTENTS).unwrap_or_default();
+        let max_len = self.xref.settings().max_decoded_len.unwrap_or(usize::MAX);
         let mut data = vec![];
 
         for stream in streams.filter_iter::<Stream<'a>>() {
             if let Ok(decoded) = stream.decoded_data() {
+                if data.len().saturating_add(decoded.len()) >= max_len {
+                    return Cow::Borrowed(&[]);
+                }
+
                 data.extend_from_slice(&decoded);
                 // Streams must have at least one whitespace in-between.
                 data.push(b' ');

@@ -9,13 +9,13 @@ use crate::object::dict::keys::{
     XREF_STM,
 };
 use crate::object::dict::names::{CATALOG, OBJ_STM};
-use crate::object::stream::skip_stream_start;
+use crate::object::stream::{ImageDecodeParams, skip_stream_start};
 use crate::object::{
     self, Array, DateTime, Dict, FromObject, Name, Object, ObjectIdentifier, Origin, Stream,
 };
-use crate::pdf::{LoadPdfError, PdfVersion};
+use crate::pdf::{LoadPdfError, LoadSettings, PdfVersion};
 use crate::reader::Reader;
-use crate::sync::{FxHashMap, FxHashSet, OnceLock};
+use crate::sync::{Counter, FxHashMap, FxHashSet, OnceLock};
 use crate::trivia::is_white_space_character;
 use crate::util::{find_needle, findr_needle};
 use alloc::boxed::Box;
@@ -42,12 +42,19 @@ pub struct XRef {
     decryptor: Option<Decryptor>,
     trailer_offset: Option<usize>,
     root_id: ObjectIdentifier,
+    settings: LoadSettings,
+    retained: Counter,
 }
 
 impl XRef {
     /// Return the object with the given identifier.
     pub fn get<'a, T: FromObject<'a>>(&'a self, id: ObjectIdentifier) -> Option<T> {
         self.load(id, 0, Object::read_indirect)?.cast()
+    }
+
+    /// Return the settings the file was loaded with.
+    pub fn settings(&self) -> &LoadSettings {
+        &self.settings
     }
 
     /// Return the object ID of the root dictionary.
@@ -61,10 +68,14 @@ impl XRef {
             .is_some_and(|root| root.get::<Dict<'_>>(OCPROPERTIES).is_some())
     }
 
-    pub(crate) fn new(data: &PdfData, password: &[u8]) -> Result<Self, LoadPdfError> {
-        match Self::read(data, password) {
+    pub(crate) fn new(
+        data: &PdfData,
+        password: &[u8],
+        settings: LoadSettings,
+    ) -> Result<Self, LoadPdfError> {
+        match Self::read(data, password, settings) {
             Err(LoadPdfError::Invalid) => {
-                let mut xref = Self::with_table(data, Table::default());
+                let mut xref = Self::with_table(data, Table::default(), settings);
                 xref.rebuild(password)?;
                 xref.check_root()?;
 
@@ -151,13 +162,20 @@ impl XRef {
             .ok()?
     }
 
-    fn read(data: &PdfData, password: &[u8]) -> Result<Self, LoadPdfError> {
+    pub(crate) fn retain(&self, len: usize) -> bool {
+        let max = self.settings.max_retained_len.unwrap_or(usize::MAX);
+
+        self.retained.add_within(len, max)
+    }
+
+    fn read(data: &PdfData, password: &[u8], settings: LoadSettings) -> Result<Self, LoadPdfError> {
+        let max_len = settings.max_decoded_len.unwrap_or(usize::MAX);
         let mut table = Table::default();
         let trailer_offset = find_last_xref_pos(data.as_ref())
-            .and_then(|pos| populate_xref_impl(data.as_ref(), pos, &mut table))
+            .and_then(|pos| populate_xref_impl(data.as_ref(), pos, &mut table, max_len))
             .ok_or(LoadPdfError::Invalid)?;
 
-        let mut xref = Self::with_table(data, table);
+        let mut xref = Self::with_table(data, table, settings);
         xref.trailer_offset = Some(trailer_offset);
         xref.set_up_decryption(password)?;
         xref.root_id = xref
@@ -252,7 +270,7 @@ impl XRef {
         true
     }
 
-    fn with_table(data: &PdfData, table: Table) -> Self {
+    fn with_table(data: &PdfData, table: Table, settings: LoadSettings) -> Self {
         Self {
             data: data.clone(),
             table,
@@ -260,6 +278,8 @@ impl XRef {
             decryptor: None,
             trailer_offset: None,
             root_id: ObjectIdentifier::new(0, 0),
+            settings,
+            retained: Counter::default(),
         }
     }
 
@@ -273,6 +293,7 @@ impl XRef {
             // Object streams loaded before decryption was set up are unusable.
             self.table.clear_object_streams();
             self.repaired.take();
+            self.retained.reset();
         }
 
         Ok(())
@@ -308,7 +329,7 @@ impl XRef {
 
     fn repair(&self) -> &Table {
         self.repaired.get_or_init(|| {
-            let mut xref = Self::with_table(&self.data, Table::default());
+            let mut xref = Self::with_table(&self.data, Table::default(), self.settings);
             xref.decryptor = self.decryptor.clone();
             xref.index(&Scan::new(self.data.as_ref()));
 
@@ -386,9 +407,13 @@ impl XRef {
             // Not in `get_or_init`, because this can load the same object stream again.
             let object_stream = self
                 .load_from(table, id, depth + 1, Object::read_indirect)?
-                .and_then(|object| ObjectStream::new(&object.cast()?));
+                .and_then(|object| ObjectStream::new(&object.cast()?))
+                .filter(|object_stream| self.retain(object_stream.data.len()));
+            let len = object_stream.as_ref().map_or(0, |o| o.data.len());
 
-            let _ = cached.set(object_stream);
+            if cached.set(object_stream).is_err() {
+                self.retained.sub(len);
+            }
         }
 
         Ok(cached.get().and_then(Option::as_ref))
@@ -650,9 +675,9 @@ fn find_stream_end(data: &Reader<'_>) -> Option<usize> {
     }
 }
 
-fn populate_xref_impl(data: &[u8], pos: usize, table: &mut Table) -> Option<usize> {
+fn populate_xref_impl(data: &[u8], pos: usize, table: &mut Table, max_len: usize) -> Option<usize> {
     let mut visited = BTreeSet::new();
-    populate_xref_impl_inner(data, pos, table, &mut visited)
+    populate_xref_impl_inner(data, pos, table, &mut visited, max_len)
 }
 
 fn populate_xref_impl_inner(
@@ -660,6 +685,7 @@ fn populate_xref_impl_inner(
     pos: usize,
     table: &mut Table,
     visited: &mut BTreeSet<usize>,
+    max_len: usize,
 ) -> Option<usize> {
     if !visited.insert(pos) {
         return None;
@@ -675,9 +701,9 @@ fn populate_xref_impl_inner(
     reader.skip_white_spaces_and_comments();
 
     if ObjectIdentifier::read_header(&mut reader.clone()).is_some() {
-        populate_from_xref_stream(data, &mut reader, table, Some(visited))
+        populate_from_xref_stream(data, &mut reader, table, Some(visited), max_len)
     } else {
-        populate_from_xref_table(data, &mut reader, table, visited)
+        populate_from_xref_table(data, &mut reader, table, visited, max_len)
     }
 }
 
@@ -686,6 +712,7 @@ fn populate_from_xref_stream<'a>(
     reader: &mut Reader<'a>,
     table: &mut Table,
     visited: Option<&mut BTreeSet<usize>>,
+    max_len: usize,
 ) -> Option<usize> {
     ObjectIdentifier::read_header(reader)?;
     reader.skip_white_spaces_and_comments();
@@ -695,7 +722,7 @@ fn populate_from_xref_stream<'a>(
     if let Some(visited) = visited
         && let Some(prev) = stream.dict().get::<i32>(PREV)
     {
-        populate_xref_impl_inner(data, prev as usize, table, visited)?;
+        populate_xref_impl_inner(data, prev as usize, table, visited, max_len)?;
     }
 
     let size = stream.dict().get::<u32>(SIZE)?;
@@ -706,7 +733,10 @@ fn populate_from_xref_stream<'a>(
         return None;
     }
 
-    let xref_data = stream.decoded_data().ok()?;
+    let xref_data = stream
+        .decoded_image_with_limit(&ImageDecodeParams::default(), Some(max_len))
+        .ok()?
+        .data;
     let mut xref_reader = Reader::new(xref_data.as_ref());
 
     if let Some(arr) = stream.dict().get::<Array<'_>>(INDEX) {
@@ -825,6 +855,7 @@ fn populate_from_xref_table<'a>(
     reader: &mut Reader<'a>,
     table: &mut Table,
     visited: &mut BTreeSet<usize>,
+    max_len: usize,
 ) -> Option<usize> {
     let (trailer_offset, trailer) = read_xref_table_trailer(&mut reader.clone())?;
 
@@ -835,14 +866,14 @@ fn populate_from_xref_table<'a>(
     let mut max_obj = 0;
 
     if let Some(prev) = trailer.get::<i32>(PREV) {
-        populate_xref_impl_inner(data, prev as usize, table, visited)?;
+        populate_xref_impl_inner(data, prev as usize, table, visited, max_len)?;
     }
 
     // In hybrid files, `XRefStm` entries override `Prev` ones.
     if let Some(xref_stm) = trailer.get::<i32>(XREF_STM) {
         let mut stm_reader = Reader::new_with(data, xref_stm as usize);
         stm_reader.skip_white_spaces_and_comments();
-        populate_from_xref_stream(data, &mut stm_reader, table, None)?;
+        populate_from_xref_stream(data, &mut stm_reader, table, None, max_len)?;
     }
 
     while let Some(header) = SubsectionHeader::read(reader) {
@@ -999,7 +1030,7 @@ mod tests {
             table.insert(ObjectIdentifier::new(*number, 0), entry);
         }
 
-        XRef::with_table(&data.into(), table)
+        XRef::with_table(&data.into(), table, LoadSettings::default())
     }
 
     #[test]
@@ -1085,7 +1116,7 @@ mod tests {
 
         let mut table = Table::default();
         let xref_pos = find_last_xref_pos(pdf.as_ref()).unwrap();
-        assert!(populate_xref_impl(pdf.as_ref(), xref_pos, &mut table).is_none());
+        assert!(populate_xref_impl(pdf.as_ref(), xref_pos, &mut table, usize::MAX).is_none());
     }
 
     #[test]
@@ -1112,7 +1143,7 @@ mod tests {
         );
 
         let mut table = Table::default();
-        assert!(populate_xref_impl(&data, pos, &mut table).is_some());
+        assert!(populate_xref_impl(&data, pos, &mut table, usize::MAX).is_some());
         assert_eq!(
             table.entries[&ObjectIdentifier::new(1, 0)],
             EntryType::Normal(11)
@@ -1146,7 +1177,7 @@ mod tests {
         );
 
         let mut table = Table::default();
-        assert!(populate_xref_impl(&data, pos, &mut table).is_some());
+        assert!(populate_xref_impl(&data, pos, &mut table, usize::MAX).is_some());
         assert_eq!(
             table.entries[&ObjectIdentifier::new(1, 0)],
             EntryType::Normal(21)
@@ -1209,7 +1240,7 @@ mod tests {
         let data = b"1 0 obj\n<< /Type /XRef /Size 2147483647 /W [0 0 0] /Length 0 >>\n\
             stream\n\nendstream\nendobj\n";
 
-        populate_xref_impl(data, 0, &mut Table::default());
+        populate_xref_impl(data, 0, &mut Table::default(), usize::MAX);
     }
 
     #[test]

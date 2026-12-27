@@ -2,7 +2,7 @@ use crate::reader::Reader;
 use crate::trivia::is_white_space_character;
 use alloc::vec::Vec;
 
-pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode(data: &[u8], max_len: usize) -> Option<Vec<u8>> {
     const POW_85: [u32; 5] = [52200625, 614125, 7225, 85, 1];
 
     let mut reader = Reader::new(data);
@@ -52,15 +52,19 @@ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
         Some(())
     };
 
-    let mut decoded = Vec::with_capacity(data.len() * 4 / 5);
+    let mut decoded = Vec::with_capacity((data.len() * 4 / 5).min(max_len));
     let mut group = Vec::with_capacity(5);
 
     loop {
+        if decoded.len() > max_len {
+            return None;
+        }
+
         let Some(b) = read_byte() else {
             // Be lenient and accept what we have (see PDFBOX-5910).
             flush_group(&mut group, &mut decoded)?;
 
-            return Some(decoded);
+            return (decoded.len() <= max_len).then_some(decoded);
         };
 
         match b {
@@ -79,9 +83,22 @@ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
                 // Lenient: accept a missing `>`.
                 flush_group(&mut group, &mut decoded)?;
 
-                return Some(decoded);
+                return (decoded.len() <= max_len).then_some(decoded);
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode;
+
+    #[test]
+    fn decode_too_long() {
+        let zeros = [&b"z".repeat(1000)[..], b"~>"].concat();
+
+        assert!(decode(&zeros, 3999).is_none());
+        assert_eq!(decode(&zeros, 4000).unwrap().len(), 4000);
     }
 }

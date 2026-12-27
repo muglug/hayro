@@ -9,6 +9,37 @@ use crate::xref::XRef;
 pub use crate::crypto::DecryptionError;
 use crate::metadata::Metadata;
 
+/// Settings for loading a PDF file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LoadSettings {
+    /// The maximum number of bytes decoding one stream may produce (`None` = unlimited).
+    /// Defaults to `None`.
+    pub max_decoded_len: Option<usize>,
+    /// The maximum number of bytes of decoded object streams the file may keep (`None` = unlimited).
+    /// Defaults to `None`.
+    pub max_retained_len: Option<usize>,
+}
+
+impl LoadSettings {
+    /// Create the default settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the maximum number of bytes decoding one stream may produce (`None` = unlimited).
+    pub fn with_max_decoded_len(mut self, max_decoded_len: Option<usize>) -> Self {
+        self.max_decoded_len = max_decoded_len;
+        self
+    }
+
+    /// Set the maximum number of bytes of decoded object streams the file may keep (`None` = unlimited).
+    pub fn with_max_retained_len(mut self, max_retained_len: Option<usize>) -> Self {
+        self.max_retained_len = max_retained_len;
+        self
+    }
+}
+
 /// A PDF file.
 pub struct Pdf {
     xref: Arc<XRef>,
@@ -29,10 +60,19 @@ impl Pdf {
         data: impl Into<PdfData>,
         password: &str,
     ) -> Result<Self, LoadPdfError> {
+        Self::new_with_settings(data, password, LoadSettings::default())
+    }
+
+    /// Try to read the given PDF file with a password and settings.
+    pub fn new_with_settings(
+        data: impl Into<PdfData>,
+        password: &str,
+        settings: LoadSettings,
+    ) -> Result<Self, LoadPdfError> {
         let data = data.into();
         let password = password.as_bytes();
         let version = find_version(data.as_ref()).unwrap_or(PdfVersion::Pdf10);
-        let xref = Arc::new(XRef::new(&data, password)?);
+        let xref = Arc::new(XRef::new(&data, password, settings)?);
         let pages = CachedPages::new(xref.clone()).ok_or(LoadPdfError::Invalid)?;
 
         Ok(Self {

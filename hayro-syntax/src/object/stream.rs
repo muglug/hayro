@@ -85,6 +85,15 @@ impl<'a> Stream<'a> {
         &self,
         image_params: &ImageDecodeParams,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
+        self.decoded_image_with_limit(image_params, None)
+    }
+
+    /// Return the decoded data of the stream, producing at most `max_decoded_len` bytes.
+    pub fn decoded_image_with_limit(
+        &self,
+        image_params: &ImageDecodeParams,
+        max_decoded_len: Option<usize>,
+    ) -> Result<FilterResult<'a>, DecodeFailure> {
         if matches!(
             self.dict.get::<Object<'_>>(F),
             Some(Object::String(_) | Object::Dict(_))
@@ -92,8 +101,23 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::StreamDecode);
         }
 
+        let max_len = max_decoded_len
+            .unwrap_or(usize::MAX)
+            .min(self.dict.origin().max_decoded_len().unwrap_or(usize::MAX));
         let data = self.raw_data();
         let filters_and_params = self.filters_and_params();
+        // These decode to a size of their own, which can be smaller than the declared one.
+        let scaled = filters_and_params
+            .filters
+            .iter()
+            .any(|f| matches!(f, Filter::DctDecode | Filter::JpxDecode));
+        let declared = (image_params.width as usize)
+            .saturating_mul(image_params.height as usize)
+            .saturating_mul(usize::from(image_params.num_components.unwrap_or(1)));
+
+        if !scaled && declared > max_len {
+            return Err(DecodeFailure::ImageDecode);
+        }
 
         let mut current: Option<FilterResult<'a>> = None;
 
@@ -111,14 +135,19 @@ impl<'a> Stream<'a> {
                 current.as_ref().map(|c| c.data.as_ref()).unwrap_or(&data),
                 params,
                 image_params,
+                max_len,
             )?;
             current = Some(new);
         }
 
-        Ok(current.unwrap_or(FilterResult {
-            data,
-            image_data: None,
-        }))
+        match current {
+            Some(result) => Ok(result),
+            None if data.len() > max_len => Err(DecodeFailure::StreamDecode),
+            None => Ok(FilterResult {
+                data,
+                image_data: None,
+            }),
+        }
     }
 
     pub(crate) fn new(data: &'a [u8], dict: Dict<'a>) -> Self {

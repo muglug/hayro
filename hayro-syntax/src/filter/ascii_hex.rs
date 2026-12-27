@@ -2,11 +2,11 @@ use crate::trivia::is_white_space_character;
 use crate::util::ByteBuf;
 use alloc::vec::Vec;
 
-pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
-    decode_into(data)
+pub(crate) fn decode(data: &[u8], max_len: usize) -> Option<Vec<u8>> {
+    decode_into(data, max_len)
 }
 
-pub(crate) fn decode_into<B: ByteBuf>(data: &[u8]) -> Option<B> {
+pub(crate) fn decode_into<B: ByteBuf>(data: &[u8], max_len: usize) -> Option<B> {
     let mut has_whitespace = false;
     let mut end = data.len();
 
@@ -20,9 +20,13 @@ pub(crate) fn decode_into<B: ByteBuf>(data: &[u8]) -> Option<B> {
     }
 
     let data = &data[..end];
-    let mut decoded = B::with_capacity(data.len().div_ceil(2));
+    let mut decoded = B::with_capacity(data.len().div_ceil(2).min(max_len));
 
     if !has_whitespace {
+        if data.len().div_ceil(2) > max_len {
+            return None;
+        }
+
         let (chunks, remainder) = data.as_chunks::<2>();
 
         for &[hi, lo] in chunks {
@@ -43,8 +47,20 @@ pub(crate) fn decode_into<B: ByteBuf>(data: &[u8]) -> Option<B> {
             }
         };
 
+        let mut len = 0;
+
         loop {
-            match (read_byte(), read_byte()) {
+            let pair = (read_byte(), read_byte());
+
+            if pair.0.is_some() {
+                len += 1;
+
+                if len > max_len {
+                    return None;
+                }
+            }
+
+            match pair {
                 (Some(hi), Some(lo)) => {
                     decoded.push(decode_hex_digit(hi)? << 4 | decode_hex_digit(lo)?);
                 }
@@ -78,24 +94,43 @@ mod tests {
     #[test]
     fn decode_simple() {
         let input = b"AF3E2901>";
-        assert_eq!(decode(input).unwrap(), vec![0xaf, 0x3e, 0x29, 0x01]);
+        assert_eq!(
+            decode(input, usize::MAX).unwrap(),
+            vec![0xaf, 0x3e, 0x29, 0x01]
+        );
     }
 
     #[test]
     fn decode_whitespaces() {
         let input = b"AF3   E2   901>";
-        assert_eq!(decode(input).unwrap(), vec![0xaf, 0x3e, 0x29, 0x01]);
+        assert_eq!(
+            decode(input, usize::MAX).unwrap(),
+            vec![0xaf, 0x3e, 0x29, 0x01]
+        );
     }
 
     #[test]
     fn decode_without_gt() {
         let input = b"AF3E2901";
-        assert_eq!(decode(input).unwrap(), vec![0xaf, 0x3e, 0x29, 0x01]);
+        assert_eq!(
+            decode(input, usize::MAX).unwrap(),
+            vec![0xaf, 0x3e, 0x29, 0x01]
+        );
     }
 
     #[test]
     fn decode_with_padding() {
         let input = b"AF3E291>";
-        assert_eq!(decode(input).unwrap(), vec![0xaf, 0x3e, 0x29, 0x10]);
+        assert_eq!(
+            decode(input, usize::MAX).unwrap(),
+            vec![0xaf, 0x3e, 0x29, 0x10]
+        );
+    }
+
+    #[test]
+    fn decode_too_long() {
+        assert!(decode(b"414243>", 2).is_none());
+        assert!(decode(b"41 42 43>", 2).is_none());
+        assert_eq!(decode(b"41 42 43>", 3).unwrap(), b"ABC");
     }
 }

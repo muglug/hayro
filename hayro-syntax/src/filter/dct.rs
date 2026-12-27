@@ -2,6 +2,7 @@ use crate::object::Dict;
 use crate::object::dict::keys::COLOR_TRANSFORM;
 use crate::object::stream::{FilterResult, ImageColorSpace, ImageData, ImageDecodeParams};
 use alloc::borrow::Cow;
+use alloc::vec::Vec;
 use core::num::NonZeroU32;
 use zune_jpeg::zune_core::bytestream::{ZByteReaderTrait, ZCursor};
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -12,6 +13,7 @@ pub(crate) fn decode(
     data: &[u8],
     params: &Dict<'_>,
     image_params: &ImageDecodeParams,
+    max_len: usize,
 ) -> Option<FilterResult<'static>> {
     if image_params.width > u16::MAX as u32 || image_params.height > u16::MAX as u32 {
         return None;
@@ -61,6 +63,26 @@ pub(crate) fn decode(
     let scale = image_params
         .target_dimension
         .and_then(|target| scale_for_target(&decoder, target));
+
+    let (width, height) = match scale {
+        Some(scale) => decoder.scaled_dimensions(scale)?,
+        None => decoder.dimensions()?,
+    };
+
+    let output_len = width
+        .checked_mul(height)?
+        .checked_mul(out_colorspace.num_components())?;
+    // Progressive images keep the coefficients of the whole image until the last scan.
+    let progressive = decoder.info()?.sof.is_progressive();
+    let coefficients_len = if progressive {
+        progressive_coefficients_len(&data)?
+    } else {
+        0
+    };
+
+    if output_len.max(coefficients_len) > max_len {
+        return None;
+    }
 
     decoder.set_options(
         DecoderOptions::default()
@@ -159,6 +181,40 @@ fn maybe_patch_jpeg_dimensions<'a>(
     Some(Cow::Owned(patched))
 }
 
+fn progressive_coefficients_len(data: &[u8]) -> Option<usize> {
+    let sof = find_sof_marker(data)?;
+    let read_u16 = |at: usize| Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]));
+    let height = usize::from(read_u16(sof.checked_add(5)?)?);
+    let width = usize::from(read_u16(sof.checked_add(7)?)?);
+    let count = usize::from(*data.get(sof.checked_add(9)?)?);
+    let factors = (0..count)
+        .map(|i| {
+            let factor = *data.get(sof.checked_add(11)?.checked_add(3 * i)?)?;
+            Some((
+                usize::from(factor >> 4).max(1),
+                usize::from(factor & 0x0F).max(1),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    if count == 1 {
+        return width
+            .div_ceil(8)
+            .checked_mul(height.div_ceil(8))?
+            .checked_mul(128);
+    }
+
+    let h_max = factors.iter().map(|f| f.0).max()?;
+    let v_max = factors.iter().map(|f| f.1).max()?;
+    let mcus = width
+        .div_ceil(8 * h_max)
+        .checked_mul(height.div_ceil(8 * v_max))?;
+
+    factors.iter().try_fold(0_usize, |len, (h, v)| {
+        len.checked_add(mcus.checked_mul(64 * h * v * size_of::<i16>())?)
+    })
+}
+
 fn find_sof_marker(data: &[u8]) -> Option<usize> {
     let mut i = 0_usize;
 
@@ -197,4 +253,59 @@ fn find_sof_marker(data: &[u8]) -> Option<usize> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode;
+    use crate::object::Dict;
+    use crate::object::stream::ImageDecodeParams;
+
+    #[test]
+    fn decode_too_long() {
+        let data = include_bytes!("../../tests/assets/rgb_16x16.jpg");
+        let params = ImageDecodeParams {
+            width: 16,
+            height: 16,
+            ..Default::default()
+        };
+
+        assert!(decode(data, &Dict::default(), &params, 767).is_none());
+        assert_eq!(
+            decode(data, &Dict::default(), &params, 768)
+                .unwrap()
+                .data
+                .len(),
+            768
+        );
+
+        let halved = ImageDecodeParams {
+            target_dimension: Some((8, 8)),
+            ..params
+        };
+        assert!(decode(data, &Dict::default(), &halved, 191).is_none());
+        assert_eq!(
+            decode(data, &Dict::default(), &halved, 192)
+                .unwrap()
+                .data
+                .len(),
+            192
+        );
+    }
+
+    #[test]
+    fn decode_progressive_too_long() {
+        let data = include_bytes!("../../tests/assets/rgb_16x16_progressive.jpg");
+        let params = ImageDecodeParams {
+            width: 16,
+            height: 16,
+            target_dimension: Some((8, 8)),
+            ..Default::default()
+        };
+        // Luma at full size and two chroma components at a quarter, two bytes a sample.
+        let coefficients = (16 * 16 + 2 * 8 * 8) * 2;
+
+        assert!(decode(data, &Dict::default(), &params, coefficients - 1).is_none());
+        assert!(decode(data, &Dict::default(), &params, coefficients).is_some());
+    }
 }
