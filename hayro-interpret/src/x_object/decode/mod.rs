@@ -72,7 +72,7 @@ fn decode_context<'a>(
 
     let decoded = obj
         .stream
-        .decoded_image(&decode_params)
+        .decoded_image_with_limit(&decode_params, obj.max_decoded_len)
         .map_err(|_| (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure))
         .ok()?;
 

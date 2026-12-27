@@ -27,6 +27,8 @@ pub(crate) struct ImageXObject<'a> {
     pub(crate) stream: Stream<'a>,
     pub(crate) transfer_function: Option<ActiveTransferFunction>,
     pub(crate) warning_sink: WarningSinkFn,
+    // Inline images aren't in the file, so they don't have its limit themselves.
+    pub(crate) max_decoded_len: Option<usize>,
 }
 
 impl<'a> ImageXObject<'a> {
@@ -64,6 +66,10 @@ impl<'a> ImageXObject<'a> {
             &context.settings.warning_sink,
             context.compositing().transfer_function.clone(),
         )
+        .map(|image| Self {
+            max_decoded_len: context.xref.settings().max_decoded_len,
+            ..image
+        })
     }
 
     pub(crate) fn new_mask(
@@ -208,6 +214,7 @@ impl<'a> ImageXObject<'a> {
             interpolate,
             stream: stream.clone(),
             kind,
+            max_decoded_len: None,
         })
     }
 
