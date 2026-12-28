@@ -148,8 +148,9 @@ fn append_text_string<'a>(
 
             ctx.glyph_scratch.push(PositionedGlyph { glyph, transform });
 
+            // Showing only half of them means that no run of a long string is a short one.
             if ctx.glyph_scratch.len() >= MAX_RUN_LEN {
-                show_glyph_run(ctx, device);
+                show_glyphs_up_to(ctx, device, MAX_RUN_LEN / 2);
             }
         }
 
@@ -158,7 +159,11 @@ fn append_text_string<'a>(
 }
 
 fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device<'a>) {
-    if ctx.glyph_scratch.is_empty() {
+    show_glyphs_up_to(ctx, device, ctx.glyph_scratch.len());
+}
+
+fn show_glyphs_up_to<'a>(ctx: &mut Context<'a>, device: &mut impl Device<'a>, end: usize) {
+    if end == 0 {
         return;
     }
 
@@ -169,7 +174,7 @@ fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device<'a>) {
         WritingMode::Vertical
     };
     let run = GlyphRun {
-        glyphs: &ctx.glyph_scratch,
+        glyphs: &ctx.glyph_scratch[..end],
         writing_mode,
     };
 
@@ -215,7 +220,7 @@ fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device<'a>) {
         ctx.text_state_mut().clip_paths.extend(clip_path);
     }
 
-    ctx.glyph_scratch.clear();
+    ctx.glyph_scratch.drain(..end);
 }
 
 fn clip_glyph(clip_path: &mut BezPath, glyph: &PositionedGlyph<'_>) {

@@ -118,8 +118,6 @@ fn standard_font_without_font_data() {
 
 #[test]
 fn long_string() {
-    const LEN: usize = 100_000;
-
     #[derive(Default)]
     struct Runs(Vec<usize>);
 
@@ -135,15 +133,21 @@ fn long_string() {
         fn pop_transparency_group(&mut self) {}
     }
 
-    let pdf = with_font(
-        &format!("({}) Tj", "A".repeat(LEN)),
-        "/Subtype /Type1 /BaseFont /Helvetica",
-    );
-    let mut runs = Runs::default();
-    interpret(pdf.build(), InterpreterSettings::default(), &mut runs);
+    for len in [3, 4_095, 4_096, 4_097, 6_145, 100_000] {
+        let pdf = with_font(
+            &format!("({}) Tj", "A".repeat(len)),
+            "/Subtype /Type1 /BaseFont /Helvetica",
+        );
+        let mut runs = Runs::default();
+        interpret(pdf.build(), InterpreterSettings::default(), &mut runs);
 
-    assert_eq!(runs.0.iter().sum::<usize>(), LEN);
-    assert!(runs.0.iter().all(|len| *len < LEN / 10));
+        assert_eq!(runs.0.iter().sum::<usize>(), len);
+        assert!(
+            runs.0
+                .iter()
+                .all(|run| (len.min(2_048)..=4_096).contains(run))
+        );
+    }
 }
 
 #[test]
