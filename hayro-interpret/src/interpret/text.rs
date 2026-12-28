@@ -9,6 +9,9 @@ use hayro_syntax::object::{Array, Object};
 use hayro_syntax::page::Resources;
 use kurbo::{Affine, BezPath};
 
+// A glyph takes far more memory than its code, so long strings are shown in several runs.
+const MAX_RUN_LEN: usize = 4096;
+
 pub(crate) fn show_text_string<'a>(
     ctx: &mut Context<'a>,
     device: &mut impl Device<'a>,
@@ -16,7 +19,7 @@ pub(crate) fn show_text_string<'a>(
     text: &object::String<'_>,
 ) {
     begin_glyph_run(ctx);
-    append_text_string(ctx, resources, text);
+    append_text_string(ctx, device, resources, text);
     show_glyph_run(ctx, device);
 }
 
@@ -30,7 +33,7 @@ pub(crate) fn show_texts<'a>(
     for obj in texts.iter::<Object<'_>>() {
         match obj {
             Object::Number(num) => ctx.text_state_mut().apply_adjustment(num.as_f32()),
-            Object::String(text) => append_text_string(ctx, resources, &text),
+            Object::String(text) => append_text_string(ctx, device, resources, &text),
             _ => {}
         }
     }
@@ -115,6 +118,7 @@ fn begin_glyph_run(ctx: &mut Context<'_>) {
 
 fn append_text_string<'a>(
     ctx: &mut Context<'a>,
+    device: &mut impl Device<'a>,
     resources: &Resources<'a>,
     text: &object::String<'_>,
 ) {
@@ -141,6 +145,10 @@ fn append_text_string<'a>(
             let glyph = get_glyph(&font, glyph_id, code, ctx, resources);
 
             ctx.glyph_scratch.push(PositionedGlyph { glyph, transform });
+
+            if ctx.glyph_scratch.len() >= MAX_RUN_LEN {
+                show_glyph_run(ctx, device);
+            }
         }
 
         ctx.text_state_mut().apply_code_advance(code);

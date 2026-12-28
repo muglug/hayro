@@ -1,5 +1,9 @@
-use crate::{record, text, trace};
-use hayro_interpret::InterpreterSettings;
+use crate::{interpret, record, text, trace};
+use hayro_interpret::font::GlyphRun;
+use hayro_interpret::{
+    ClipPath, Device, DrawMode, DrawProps, Image, ImageDrawProps, InterpreterSettings, Path,
+    TransparencyGroup,
+};
 use hayro_test_support::{PdfBuilder, read_pdf};
 use std::sync::Arc;
 
@@ -110,6 +114,36 @@ fn standard_font_without_font_data() {
     let pdf = with_font("(Hi) Tj", "/Subtype /Type1 /BaseFont /Helvetica");
 
     assert_eq!(record(pdf.build(), settings).text, "Hi");
+}
+
+#[test]
+fn long_string() {
+    const LEN: usize = 100_000;
+
+    #[derive(Default)]
+    struct Runs(Vec<usize>);
+
+    impl<'a> Device<'a> for Runs {
+        fn draw_path(&mut self, _: &Path, _: DrawProps<'a>, _: &DrawMode) {}
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: TransparencyGroup<'a>) {}
+        fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {
+            self.0.push(run.glyphs().len());
+        }
+        fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+        fn pop_clip(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+
+    let pdf = with_font(
+        &format!("({}) Tj", "A".repeat(LEN)),
+        "/Subtype /Type1 /BaseFont /Helvetica",
+    );
+    let mut runs = Runs::default();
+    interpret(pdf.build(), InterpreterSettings::default(), &mut runs);
+
+    assert_eq!(runs.0.iter().sum::<usize>(), LEN);
+    assert!(runs.0.iter().all(|len| *len < LEN / 10));
 }
 
 fn type3_font(program: u32, next_font: u32) -> String {

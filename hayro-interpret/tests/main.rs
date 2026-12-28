@@ -11,7 +11,7 @@ mod x_object;
 use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::kurbo::Rect;
 use hayro_interpret::{
-    Context, InterpreterCache, InterpreterSettings, TransformExt, interpret_page,
+    Context, Device, InterpreterCache, InterpreterSettings, TransformExt, interpret_page,
 };
 use hayro_test_support::PdfBuilder;
 use recorder::Recorder;
@@ -29,6 +29,13 @@ fn text(data: Vec<u8>) -> String {
 }
 
 fn record(data: Vec<u8>, settings: InterpreterSettings) -> Recorder {
+    let mut recorder = Recorder::default();
+    interpret(data, settings, &mut recorder);
+
+    recorder
+}
+
+fn interpret(data: Vec<u8>, settings: InterpreterSettings, device: &mut impl for<'a> Device<'a>) {
     let pdf = Pdf::new(data).unwrap();
     let cache = InterpreterCache::new();
     let page = &pdf.pages()[0];
@@ -41,8 +48,5 @@ fn record(data: Vec<u8>, settings: InterpreterSettings) -> Recorder {
         settings,
     );
 
-    let mut recorder = Recorder::default();
-    interpret_page(page, &mut context, &mut recorder);
-
-    recorder
+    interpret_page(page, &mut context, device);
 }
