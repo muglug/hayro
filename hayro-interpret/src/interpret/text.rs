@@ -11,6 +11,8 @@ use kurbo::{Affine, BezPath};
 
 // A glyph takes far more memory than its code, so long strings are shown in several runs.
 const MAX_RUN_LEN: usize = 4096;
+// Text past this is left out of the clipping path, which has to be kept as a whole.
+const MAX_CLIP_ELEMENTS: usize = 1 << 20;
 
 pub(crate) fn show_text_string<'a>(
     ctx: &mut Context<'a>,
@@ -200,7 +202,8 @@ fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device<'a>) {
         }
     }
 
-    let clip_path = render_mode.clip().then(|| {
+    let has_room = ctx.text_state().clip_paths.elements().len() < MAX_CLIP_ELEMENTS;
+    let clip_path = (render_mode.clip() && has_room).then(|| {
         let mut clip_path = BezPath::new();
         for glyph in run.glyphs() {
             clip_glyph(&mut clip_path, glyph);

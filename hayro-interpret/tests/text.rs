@@ -146,6 +146,25 @@ fn long_string() {
     assert!(runs.0.iter().all(|len| *len < LEN / 10));
 }
 
+#[test]
+fn long_clipping_text() {
+    let shows = |count: usize| {
+        let content = format!("7 Tr {}", "(AAAAAAAAAA) Tj ".repeat(count));
+        let pdf = with_font(&content, "/Subtype /Type1 /BaseFont /Helvetica");
+
+        trace(pdf.build())
+            .iter()
+            .filter(|line| line.starts_with("clip"))
+            .map(String::len)
+            .sum::<usize>()
+    };
+
+    let limited = shows(30_000);
+
+    assert!(shows(1_000) < limited / 2);
+    assert_eq!(shows(60_000), limited);
+}
+
 fn type3_font(program: u32, next_font: u32) -> String {
     format!(
         "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] \
